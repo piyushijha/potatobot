@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+gps_mapping/zap_log.csv
+gps_mapping/weed_map.html
