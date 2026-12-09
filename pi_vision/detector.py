@@ -1,5 +1,5 @@
 ﻿from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
@@ -31,9 +31,15 @@ def is_in_zap_zone(det: Detection, zap_zone: Tuple[int, int, int, int] = ZAP_ZON
 
 
 class WeedPotatoDetector:
-    def __init__(self, conf_threshold: float = 0.5, use_mock: bool = True):
+    def __init__(
+        self,
+        conf_threshold: float = 0.5,
+        use_mock: bool = True,
+        infer_fn: Optional[Callable[[object], List[Detection]]] = None,
+    ):
         self.conf_threshold = conf_threshold
         self.use_mock = use_mock
+        self.infer_fn = infer_fn
 
     def detect(self, frame=None) -> List[Detection]:
         if self.use_mock:
@@ -41,6 +47,18 @@ class WeedPotatoDetector:
                 Detection(label="potato", confidence=0.93, bbox=(50, 190, 155, 310)),
                 Detection(label="weed", confidence=0.88, bbox=(288, 345, 352, 422)),
             ]
+
+        if frame is not None and self.infer_fn is not None:
+            raw = self.infer_fn(frame)
+            parsed: List[Detection] = []
+            for item in raw:
+                if isinstance(item, Detection):
+                    parsed.append(item)
+                elif isinstance(item, tuple) and len(item) == 3:
+                    label, conf, bbox = item
+                    parsed.append(Detection(label=str(label), confidence=float(conf), bbox=tuple(bbox)))
+            return parsed
+
         return []
 
     def evaluate_frame(self, frame=None) -> dict:
@@ -61,15 +79,19 @@ class WeedPotatoDetector:
 
 
 def main():
-    detector = WeedPotatoDetector(use_mock=True)
-    result = detector.evaluate_frame()
-    print("Potato count:", result["potato_count"])
-    print("Weed count:", result["weed_count"])
-    print("Crop in danger (Zap Zone overlap):", result["crop_in_danger"])
-    print("Ready to zap:", result["ready_to_zap"])
-    if result["target_weed"]:
-        tw = result["target_weed"]
-        print(f"Target weed: conf={tw.confidence:.2f}, center={tw.center}, bbox={tw.bbox}")
+    # 1. Default mock check
+    mock_det = WeedPotatoDetector(use_mock=True)
+    res_mock = mock_det.evaluate_frame()
+    print("Mock -> potato:", res_mock["potato_count"], "weed:", res_mock["weed_count"], "ready:", res_mock["ready_to_zap"])
+
+    # 2. Custom inference hook check (no external model required for smoke test)
+    def dummy_infer(_frame):
+        return [Detection(label="weed", confidence=0.92, bbox=(295, 355, 345, 410))]
+
+    hook_det = WeedPotatoDetector(use_mock=False, infer_fn=dummy_infer)
+    res_hook = hook_det.evaluate_frame(frame="FAKE_640x480_FRAME")
+    tw = res_hook["target_weed"]
+    print(f"Hook -> ready={res_hook['ready_to_zap']}, center={tw.center if tw else None}, bbox={tw.bbox if tw else None}")
 
 
 if __name__ == "__main__":
