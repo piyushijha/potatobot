@@ -1,30 +1,32 @@
 ﻿#include <Arduino.h>
 #include <ESP32Servo.h>
 
-// --- Pin Definitions (adjust to match your wiring) ---
-static const int PIN_L_PWM = 25;
-static const int PIN_L_IN1 = 26;
-static const int PIN_L_IN2 = 27;
+// --- BTS7960 Pin Definitions (matches wiring guide) ---
+static const int PIN_L_EN   = 25;  // Tied to R_EN and L_EN on Left BTS7960
+static const int PIN_L_RPWM = 26;
+static const int PIN_L_LPWM = 27;
 
-static const int PIN_R_PWM = 32;
-static const int PIN_R_IN1 = 33;
-static const int PIN_R_IN2 = 14;
+static const int PIN_R_EN   = 14;  // Tied to R_EN and L_EN on Right BTS7960
+static const int PIN_R_RPWM = 12;
+static const int PIN_R_LPWM = 13;
 
-static const int PIN_SERVO  = 18;  // MG996R control signal (use dedicated 5V-6V BEC/rail)
-static const int PIN_ZVS_EN = 23;  // Opto-isolated gate/relay trigger for ZVS HV module (ACTIVE HIGH)
+static const int PIN_SERVO  = 18;
+static const int PIN_BUZZER = 19;
+static const int PIN_ZVS_EN = 23;
 
-// --- Servo Angles (tune for your 7.6 cm arm & chassis clearance) ---
-static const int SERVO_STOW_ANGLE   = 15;
-static const int SERVO_DEPLOY_ANGLE = 85;
+// --- Servo & Safety Limits ---
+static const int SERVO_STOW_ANGLE    = 15;
+static const int SERVO_DEPLOY_ANGLE  = 85;
+static const uint32_t MAX_ZAP_PULSE_MS  = 650;
+static const uint32_t SERIAL_TIMEOUT_MS = 1500;
+static const uint32_t PWM_FREQ_HZ       = 1000;
+static const uint8_t  PWM_RES_BITS      = 8;
 
-// --- Hard Safety Limits ---
-static const uint32_t MAX_ZAP_PULSE_MS   = 650;   // Hard cap on ZVS ON time
-static const uint32_t SERIAL_TIMEOUT_MS  = 1500;  // Safe stop if Pi stops sending commands
-static const uint32_t PWM_FREQ_HZ        = 1000;
-static const uint8_t  PWM_RES_BITS       = 8;
-
-static const int CH_L_PWM = 0;
-static const int CH_R_PWM = 1;
+// 4 PWM channels for Left/Right RPWM and LPWM
+static const int CH_L_RPWM = 0;
+static const int CH_L_LPWM = 1;
+static const int CH_R_RPWM = 2;
+static const int CH_R_LPWM = 3;
 
 Servo zapServo;
 uint32_t lastSerialMs = 0;
@@ -34,60 +36,61 @@ void setZvsOutput(bool enable) {
   digitalWrite(PIN_ZVS_EN, enable ? HIGH : LOW);
 }
 
-void setSingleMotor(int pwmCh, int in1Pin, int in2Pin, int speedPct) {
+void beepWarning(uint16_t durationMs = 120) {
+  digitalWrite(PIN_BUZZER, HIGH);
+  delay(durationMs);
+  digitalWrite(PIN_BUZZER, LOW);
+}
+
+void setBts7960Motor(int chRpwm, int chLpwm, int speedPct) {
   speedPct = constrain(speedPct, -100, 100);
-  if (speedPct == 0) {
-    digitalWrite(in1Pin, LOW);
-    digitalWrite(in2Pin, LOW);
-    ledcWrite(pwmCh, 0);
-    return;
-  }
-
-  bool forward = (speedPct > 0);
-  digitalWrite(in1Pin, forward ? HIGH : LOW);
-  digitalWrite(in2Pin, forward ? LOW : HIGH);
-
   uint8_t duty = map(abs(speedPct), 0, 100, 0, 255);
-  ledcWrite(pwmCh, duty);
+
+  if (speedPct > 0) {
+    ledcWrite(chRpwm, duty);
+    ledcWrite(chLpwm, 0);
+  } else if (speedPct < 0) {
+    ledcWrite(chRpwm, 0);
+    ledcWrite(chLpwm, duty);
+  } else {
+    ledcWrite(chRpwm, 0);
+    ledcWrite(chLpwm, 0);
+  }
 }
 
 void setMotors(int leftSpeed, int rightSpeed) {
-  setSingleMotor(CH_L_PWM, PIN_L_IN1, PIN_L_IN2, leftSpeed);
-  setSingleMotor(CH_R_PWM, PIN_R_IN1, PIN_R_IN2, rightSpeed);
+  setBts7960Motor(CH_L_RPWM, CH_L_LPWM, leftSpeed);
+  setBts7960Motor(CH_R_RPWM, CH_R_LPWM, rightSpeed);
 }
 
 void emergencySafeState() {
   setZvsOutput(false);
+  digitalWrite(PIN_BUZZER, LOW);
   setMotors(0, 0);
 }
 
 void executeZapSequence(uint32_t deployMs, uint32_t pulseMs, uint32_t dwellMs, uint32_t retractMs) {
-  // Always stop motors and ensure ZVS starts OFF
   setMotors(0, 0);
   setZvsOutput(false);
 
-  // 1. Lower MG996R 7.6 cm arm into zapping position
   zapServo.write(SERVO_DEPLOY_ANGLE);
   delay(deployMs);
 
-  // 2. Fire ZVS module while arm is stationary (hard-capped for safety)
   uint32_t safePulseMs = min(pulseMs, MAX_ZAP_PULSE_MS);
+  beepWarning(100);
   setZvsOutput(true);
   delay(safePulseMs);
 
-  // 3. Cut ZVS power first, then allow residual HV/arc bleed before lifting arm
   setZvsOutput(false);
   delay(dwellMs);
 
-  // 4. Retract servo arm back to stowed travel angle
   zapServo.write(SERVO_STOW_ANGLE);
   delay(retractMs);
 
   lastSerialMs = millis();
 }
 
-// Expected format:
-// CMD,<ACTION>,<LEFT_PCT>,<RIGHT_PCT>,<DEPLOY_S>,<PULSE_S>,<DWELL_S>,<RETRACT_S>
+// Format: CMD,<ACTION>,<LEFT_PCT>,<RIGHT_PCT>,<DEPLOY_S>,<PULSE_S>,<DWELL_S>,<RETRACT_S>
 void handleCommandLine(const String& line) {
   String trimmed = line;
   trimmed.trim();
@@ -136,19 +139,26 @@ void handleCommandLine(const String& line) {
 void setup() {
   Serial.begin(115200);
 
-  pinMode(PIN_L_IN1, OUTPUT);
-  pinMode(PIN_L_IN2, OUTPUT);
-  pinMode(PIN_R_IN1, OUTPUT);
-  pinMode(PIN_R_IN2, OUTPUT);
+  pinMode(PIN_L_EN, OUTPUT);
+  pinMode(PIN_R_EN, OUTPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
   pinMode(PIN_ZVS_EN, OUTPUT);
+
+  // Enable both BTS7960 bridges (3.3V logic)
+  digitalWrite(PIN_L_EN, HIGH);
+  digitalWrite(PIN_R_EN, HIGH);
 
   emergencySafeState();
 
-  ledcSetup(CH_L_PWM, PWM_FREQ_HZ, PWM_RES_BITS);
-  ledcAttachPin(PIN_L_PWM, CH_L_PWM);
+  ledcSetup(CH_L_RPWM, PWM_FREQ_HZ, PWM_RES_BITS);
+  ledcAttachPin(PIN_L_RPWM, CH_L_RPWM);
+  ledcSetup(CH_L_LPWM, PWM_FREQ_HZ, PWM_RES_BITS);
+  ledcAttachPin(PIN_L_LPWM, CH_L_LPWM);
 
-  ledcSetup(CH_R_PWM, PWM_FREQ_HZ, PWM_RES_BITS);
-  ledcAttachPin(PIN_R_PWM, CH_R_PWM);
+  ledcSetup(CH_R_RPWM, PWM_FREQ_HZ, PWM_RES_BITS);
+  ledcAttachPin(PIN_R_RPWM, CH_R_RPWM);
+  ledcSetup(CH_R_LPWM, PWM_FREQ_HZ, PWM_RES_BITS);
+  ledcAttachPin(PIN_R_LPWM, CH_R_LPWM);
 
   ESP32PWM::allocateTimer(2);
   zapServo.setPeriodHertz(50);
@@ -156,7 +166,7 @@ void setup() {
   zapServo.write(SERVO_STOW_ANGLE);
 
   lastSerialMs = millis();
-  Serial.println("READY,POTATOBOT_ESP32");
+  Serial.println("READY,POTATOBOT_ESP32_BTS7960");
 }
 
 void loop() {
