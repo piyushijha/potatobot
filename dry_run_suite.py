@@ -2,6 +2,7 @@
 from pathlib import Path
 from typing import List
 
+from gps_mapping.gps_logger import WeedGeoLogger
 from pi_control.serial_bridge import Esp32SerialBridge
 from pi_vision.detector import Detection, WeedPotatoDetector
 
@@ -52,6 +53,8 @@ def run_dry_run_suite(log_dir: str = "logs") -> Path:
 
     lines: List[str] = [f"PotatoBot Dry-Run Log | {datetime.now().isoformat()}"]
     bridge = Esp32SerialBridge(port=None)
+    logger = WeedGeoLogger()
+    logged_zap = False
 
     try:
         for name, detector in scenarios:
@@ -63,6 +66,21 @@ def run_dry_run_suite(log_dir: str = "logs") -> Path:
             )
             print(summary)
             lines.append(summary)
+
+            if ",STOP_AND_ZAP," in cmd_out:
+                target = eval_res.get("target_weed")
+                conf = float(target.confidence) if target is not None else 0.90
+                logger.log_zap(lat=17.445150, lon=78.348950, confidence=conf)
+                logged_zap = True
+                zap_note = f"[geo] Logged zap event (confidence={conf:.2f})"
+                print(zap_note)
+                lines.append(zap_note)
+
+        if logged_zap:
+            logger.build_map()
+            map_note = "[geo] Rebuilt weed HTML map"
+            print(map_note)
+            lines.append(map_note)
 
         stop_out = bridge.stop()
         print(f"[cleanup] {stop_out}")
