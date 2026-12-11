@@ -5,3 +5,8 @@ runs/
 dataset/
 gps_mapping/weed_map.html
 gps_mapping/zap_log.csv
+
+gps_mapping/demo_snapshots/
+gps_mapping/demo_zap_log.csv
+gps_mapping/demo_weed_map.html
+make_demo.py
