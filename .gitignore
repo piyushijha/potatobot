@@ -1,0 +1,7 @@
+﻿__pycache__/
+runs/
+*.pt
+.vscode/
+dataset/
+gps_mapping/weed_map.html
+gps_mapping/zap_log.csv
